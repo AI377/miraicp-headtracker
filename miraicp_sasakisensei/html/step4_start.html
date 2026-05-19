@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STEP 4 - スタート</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #111;
+      color: #fff;
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+      gap: 0;
+    }
+
+    h1 {
+      font-size: 1.2rem;
+      letter-spacing: 0.05em;
+      color: #ccc;
+      margin-bottom: 12px;
+    }
+
+    #guide {
+      font-size: 0.95rem;
+      color: #888;
+      margin-bottom: 40px;
+    }
+
+    /* ── プログレスサークルボタン ── */
+    #btn-container {
+      position: relative;
+      width: 200px;
+      height: 200px;
+      margin-bottom: 40px;
+    }
+
+    /* SVG リング（ポインタイベントなし・背面） */
+    #progress-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      /* stroke-dashoffset アニメーション用に -90deg 回転 */
+      transform: rotate(-90deg);
+    }
+
+    .ring-track {
+      fill: none;
+      stroke: #2a2a2a;
+      stroke-width: 8;
+    }
+
+    #ring {
+      fill: none;
+      stroke: #00e676;
+      stroke-width: 8;
+      stroke-linecap: round;
+      /* r=90 → 周長 ≈ 565.49 */
+      stroke-dasharray: 565.49;
+      stroke-dashoffset: 565.49;
+      transition: stroke-dashoffset 0.05s linear, stroke 0.3s;
+    }
+
+    /* スタートボタン本体 */
+    #start-btn {
+      position: absolute;
+      inset: 16px;          /* SVG リングの幅分内側 */
+      border-radius: 50%;
+      background: #1c1c1c;
+      border: none;
+      color: #fff;
+      font-size: 1.4rem;
+      font-weight: bold;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      transition: background 0.2s;
+      z-index: 1;
+    }
+
+    #start-btn:hover {
+      background: #252525;
+    }
+
+    #start-btn.active {
+      background: #1a2e1a;
+    }
+
+    #start-btn.done {
+      background: #003d14;
+      color: #00e676;
+    }
+
+    /* 残り秒数 */
+    #countdown {
+      font-size: 2rem;
+      font-weight: bold;
+      color: #00e676;
+      min-height: 2.4rem;
+      text-align: center;
+      margin-bottom: 24px;
+    }
+
+    /* WebSocket 接続状態 */
+    #ws-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      color: #888;
+    }
+
+    #ws-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #555;
+      transition: background 0.3s;
+    }
+
+    #ws-dot.connecting { background: #ff9800; }
+    #ws-dot.connected  { background: #00e676; }
+    #ws-dot.error      { background: #ff5252; }
+
+    /* エラーオーバーレイ */
+    #error-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.4s;
+      z-index: 200;
+    }
+
+    #error-overlay.visible {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    #error-overlay p {
+      font-size: 1.1rem;
+      color: #ff5252;
+      text-align: center;
+      max-width: 360px;
+      line-height: 1.6;
+    }
+
+    #error-overlay button {
+      margin-top: 8px;
+      padding: 10px 24px;
+      background: #333;
+      color: #ccc;
+      border: 1px solid #555;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+
+    #error-overlay button:hover {
+      background: #444;
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>STEP 4 ― スタート</h1>
+  <p id="guide">「スタート」ボタンにカーソルを5秒間乗せてください</p>
+
+  <div id="btn-container">
+    <!-- プログレスリング -->
+    <svg id="progress-svg" viewBox="0 0 200 200">
+      <circle class="ring-track" cx="100" cy="100" r="90" />
+      <circle id="ring" cx="100" cy="100" r="90" />
+    </svg>
+
+    <!-- ボタン本体（マウスイベントを受け取る） -->
+    <button id="start-btn"
+            onmouseenter="onEnter()"
+            onmouseleave="onLeave()">
+      スタート
+    </button>
+  </div>
+
+  <p id="countdown"></p>
+
+  <div id="ws-status">
+    <span id="ws-dot" class="connecting"></span>
+    <span id="ws-label">接続中...</span>
+  </div>
+
+  <div id="error-overlay" id="error-overlay">
+    <p id="error-msg">接続に失敗しました。アプリを再起動してください</p>
+    <button onclick="retryConnect()">再接続する</button>
+  </div>
+
+  <!-- 共通スクリプト -->
+  <script src="../head_angle.js"></script>
+  <script src="../gesture_model.js"></script>
+
+  <script>
+    "use strict";
+
+    // ── 定数 ──────────────────────────────────
+    const HOLD_MS         = 5000;
+    const WS_URL          = "ws://localhost:8765";
+    const WS_MAX_RETRIES  = 10;
+    const WS_RETRY_MS     = 1000;
+    const RING_CIRCUMF    = 565.49;  // 2 * π * r(90) ≈ 565.49
+
+    // ── DOM ───────────────────────────────────
+    const startBtn     = document.getElementById("start-btn");
+    const ring         = document.getElementById("ring");
+    const countdownEl  = document.getElementById("countdown");
+    const wsDot        = document.getElementById("ws-dot");
+    const wsLabel      = document.getElementById("ws-label");
+    const errorOverlay = document.getElementById("error-overlay");
+
+    // ── ホールドタイマー状態 ──────────────────
+    let isHolding   = false;
+    let holdStart   = null;
+    let rafHandle   = null;
+    let isDone      = false;
+
+    // ── WebSocket 状態 ────────────────────────
+    let ws          = null;
+    let wsRetries   = 0;
+    let wsConnected = false;
+
+    // ── ホールド開始 ──────────────────────────
+    function onEnter() {
+      if (isDone) return;
+      isHolding = true;
+      holdStart = performance.now();
+      startBtn.classList.add("active");
+      rafHandle = requestAnimationFrame(tick);
+    }
+
+    // ── ホールド中断 ──────────────────────────
+    function onLeave() {
+      if (isDone) return;
+      isHolding = false;
+      cancelAnimationFrame(rafHandle);
+      startBtn.classList.remove("active");
+      ring.style.strokeDashoffset = RING_CIRCUMF;
+      countdownEl.textContent = "";
+    }
+
+    // ── フレームごとの更新 ────────────────────
+    function tick() {
+      if (!isHolding) return;
+
+      const elapsed = performance.now() - holdStart;
+      const pct     = Math.min(elapsed / HOLD_MS, 1);
+
+      // サークルを埋める
+      ring.style.strokeDashoffset = RING_CIRCUMF * (1 - pct);
+
+      // 残り秒数
+      const remaining = Math.ceil((HOLD_MS - elapsed) / 1000);
+      countdownEl.textContent = remaining > 0 ? remaining + " 秒" : "";
+
+      if (pct >= 1) {
+        onHoldComplete();
+      } else {
+        rafHandle = requestAnimationFrame(tick);
+      }
+    }
+
+    // ── 5秒キープ完了 ─────────────────────────
+    function onHoldComplete() {
+      isDone = true;
+      cancelAnimationFrame(rafHandle);
+      ring.style.strokeDashoffset = 0;
+      ring.style.stroke = "#00e676";
+      startBtn.classList.remove("active");
+      startBtn.classList.add("done");
+      startBtn.textContent = "✓";
+      countdownEl.textContent = "";
+      setTimeout(() => {
+        const sw = screen.width, sh = screen.height;
+        const pw = 230, ph = 170;
+        const popup = window.open(
+          "step5_overlay.html",
+          "miraicp_step5",
+          `width=${pw},height=${ph},left=${sw - pw - 20},top=${sh - ph - 60},` +
+          "resizable=no,scrollbars=no,menubar=no,toolbar=no,location=no,status=no"
+        );
+        if (!popup) {
+          // ポップアップがブロックされた場合は同タブで開く
+          window.location.replace("step5_overlay.html");
+        }
+      }, 500);
+    }
+
+    // ── WebSocket 接続 ────────────────────────
+    function connectWS() {
+      setWsStatus("connecting", "接続中... (" + (wsRetries + 1) + " / " + WS_MAX_RETRIES + ")");
+
+      ws = new WebSocket(WS_URL);
+
+      ws.onopen = () => {
+        wsRetries  = 0;
+        wsConnected = true;
+        setWsStatus("connected", "接続完了");
+        errorOverlay.classList.remove("visible");
+      };
+
+      ws.onclose = () => {
+        wsConnected = false;
+        if (wsRetries < WS_MAX_RETRIES) {
+          wsRetries++;
+          setWsStatus("connecting", "再接続中... (" + wsRetries + " / " + WS_MAX_RETRIES + ")");
+          setTimeout(connectWS, WS_RETRY_MS);
+        } else {
+          setWsStatus("error", "接続失敗");
+          showError("接続に失敗しました。アプリを再起動してください");
+        }
+      };
+
+      ws.onerror = () => {
+        // onclose が後続して呼ばれるため、ここでは何もしない
+      };
+    }
+
+    function setWsStatus(state, label) {
+      wsDot.className   = state;
+      wsLabel.textContent = label;
+    }
+
+    function showError(msg) {
+      document.getElementById("error-msg").textContent = msg;
+      errorOverlay.classList.add("visible");
+    }
+
+    function retryConnect() {
+      wsRetries = 0;
+      errorOverlay.classList.remove("visible");
+      connectWS();
+    }
+
+    // ── 起動 ─────────────────────────────────
+    connectWS();
+  </script>
+
+</body>
+</html>

@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STEP 2 - キャリブレーション</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #111;
+      color: #fff;
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    h1 {
+      font-size: 1.2rem;
+      margin-bottom: 8px;
+      letter-spacing: 0.05em;
+      color: #ccc;
+    }
+
+    #step-info {
+      font-size: 0.85rem;
+      color: #888;
+      margin-bottom: 6px;
+    }
+
+    /* 全体進行バー */
+    #progress-wrap {
+      width: 480px;
+      height: 4px;
+      background: #333;
+      border-radius: 2px;
+      margin-bottom: 32px;
+      overflow: hidden;
+    }
+
+    #progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #00b0ff;
+      border-radius: 2px;
+      transition: width 0.3s ease;
+    }
+
+    /* メインUI */
+    #main-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+
+    /* 方向矢印 */
+    #arrow {
+      font-size: 6rem;
+      line-height: 1;
+      color: #888;
+      transition: color 0.3s;
+      min-height: 96px;
+      text-align: center;
+    }
+
+    /* フェーズ名 */
+    #phase-label {
+      font-size: 0.85rem;
+      color: #888;
+      letter-spacing: 0.08em;
+    }
+
+    /* 指示テキスト */
+    #instruction {
+      font-size: 1.2rem;
+      color: #ddd;
+      text-align: center;
+      min-height: 2em;
+    }
+
+    /* フェーズタイマーバー */
+    #timer-wrap {
+      width: 300px;
+      height: 8px;
+      background: #333;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    #timer-bar {
+      height: 100%;
+      width: 0%;
+      background: #00b0ff;
+      border-radius: 4px;
+      transition: width 0.1s linear;
+    }
+
+    #timer-bar.fast {
+      background: #ff6d00;
+    }
+
+    /* 小さいビデオ（右下固定） */
+    #video-wrap {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      width: 160px;
+      height: 120px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 2px solid #333;
+    }
+
+    #video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+
+    #canvas { display: none; }
+
+    /* 顔未検出オーバーレイ */
+    #overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.78);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.4rem;
+      color: #ff5252;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.4s;
+      z-index: 100;
+    }
+
+    #overlay.visible {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>STEP 2 ― キャリブレーション</h1>
+  <p id="step-info">1 / 8</p>
+
+  <div id="progress-wrap">
+    <div id="progress-bar"></div>
+  </div>
+
+  <div id="main-box">
+    <div id="arrow">↑</div>
+    <p id="phase-label">準備中</p>
+    <p id="instruction">カメラを準備中...</p>
+    <div id="timer-wrap">
+      <div id="timer-bar"></div>
+    </div>
+  </div>
+
+  <div id="video-wrap">
+    <img id="video" src="http://localhost:8081/video" alt="camera" crossorigin="anonymous">
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div id="overlay">顔が検出できません</div>
+
+  <!-- MediaPipe FaceMesh（CDN） -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
+  <!-- 共通スクリプト -->
+  <script src="../head_angle.js"></script>
+  <script src="../gesture_model.js"></script>
+
+  <script>
+    "use strict";
+
+    // ── 定数 ──────────────────────────────────
+    const DIRECTIONS    = ["up", "down", "left", "right"];
+    const ARROW_MAP     = { up: "↑", down: "↓", left: "←", right: "→" };
+    const DIR_JP        = { up: "上", down: "下", left: "左", right: "右" };
+
+    const NEUTRAL_MS    = 1500;   // ニュートラル計測時間（ms）
+    const SLOW_MS       = 3000;   // ゆっくりフェーズ（ms）
+    const FAST_MS       = 2000;   // 素早いフェーズ（ms）
+
+    const SCREEN_HALF_W = 320;    // 感度計算用（640 / 2）
+    const SCREEN_HALF_H = 240;    // 感度計算用（480 / 2）
+
+    // ── DOM ───────────────────────────────────
+    const video       = document.getElementById("video");
+    const arrowEl     = document.getElementById("arrow");
+    const phaseLbl    = document.getElementById("phase-label");
+    const instrEl     = document.getElementById("instruction");
+    const timerBar    = document.getElementById("timer-bar");
+    const progressBar = document.getElementById("progress-bar");
+    const stepInfo    = document.getElementById("step-info");
+    const overlay     = document.getElementById("overlay");
+
+    // ── 状態 ──────────────────────────────────
+    let dirIdx      = 0;
+    let phase       = "face_wait"; // face_wait | neutral | slow | fast | done
+    let phaseStart  = null;
+    let faceVisible = false;
+    let prevAngle   = null;
+    let prevTime    = null;
+
+    let neutralSamples = [];
+    let neutralAngle   = null;
+    let slowMaxDisp    = 0;
+    let fastPeakSpeed  = 0;
+
+    const slowResults = {};  // dir → 最大変位（rad）
+    const fastResults = {};  // dir → ピーク角速度（rad/s）
+
+    // ── フェーズ遷移 ──────────────────────────
+    function enterNeutral() {
+      phase = "neutral";
+      phaseStart = null;
+      neutralSamples = [];
+      neutralAngle = null;
+      const dir = DIRECTIONS[dirIdx];
+      arrowEl.textContent = ARROW_MAP[dir];
+      arrowEl.style.color = "#888";
+      phaseLbl.textContent = "ニュートラル計測中";
+      instrEl.textContent  = "正面を向いて静止してください";
+      timerBar.classList.remove("fast");
+      timerBar.style.width = "0%";
+      updateProgress();
+    }
+
+    function enterSlow() {
+      phase = "slow";
+      phaseStart = null;
+      slowMaxDisp = 0;
+      const dir = DIRECTIONS[dirIdx];
+      arrowEl.style.color = "#00b0ff";
+      phaseLbl.textContent = "ゆっくりフェーズ";
+      instrEl.textContent  = `ゆっくり${DIR_JP[dir]}を向いてください`;
+      timerBar.classList.remove("fast");
+      timerBar.style.width = "0%";
+      updateProgress();
+    }
+
+    function enterFast() {
+      phase = "fast";
+      phaseStart = null;
+      fastPeakSpeed = 0;
+      prevAngle = null;
+      prevTime  = null;
+      const dir = DIRECTIONS[dirIdx];
+      arrowEl.style.color = "#ff6d00";
+      phaseLbl.textContent = "素早いフェーズ";
+      instrEl.textContent  = `素早く${DIR_JP[dir]}の方向に動かしてください`;
+      timerBar.classList.add("fast");
+      timerBar.style.width = "0%";
+      updateProgress();
+    }
+
+    function nextDirection() {
+      slowResults[DIRECTIONS[dirIdx]] = slowMaxDisp;
+      fastResults[DIRECTIONS[dirIdx]] = fastPeakSpeed;
+      dirIdx++;
+      if (dirIdx >= DIRECTIONS.length) {
+        finishCalibration();
+      } else {
+        enterNeutral();
+      }
+    }
+
+    function finishCalibration() {
+      // ── 感度係数を算出（スクリーン半分 / 平均最大変位） ──
+      const avgYaw   = ((slowResults["left"]  || 0) + (slowResults["right"] || 0)) / 2;
+      const avgPitch = ((slowResults["up"]    || 0) + (slowResults["down"]  || 0)) / 2;
+
+      const sensitivity_x = SCREEN_HALF_W / Math.max(avgYaw,   0.05);
+      const sensitivity_y = SCREEN_HALF_H / Math.max(avgPitch, 0.05);
+
+      // ── スクロール角速度閾値（ピーク平均の50%、最低 0.3 rad/s） ──
+      const speeds   = Object.values(fastResults);
+      const avgSpeed = speeds.reduce((a, b) => a + b, 0) / speeds.length;
+      const scrollThreshold = Math.min(Math.max(avgSpeed * 0.5, 0.3), 1.0);
+
+      // ── localStorageに保存（popup含む全ウィンドウから参照可能） ──
+      localStorage.setItem("miraicp_calib", JSON.stringify({
+        sensitivity_x,
+        sensitivity_y,
+        scrollThreshold,
+        rawSlow: slowResults,
+        rawFast: fastResults,
+      }));
+
+      phase = "done";
+      arrowEl.textContent  = "✓";
+      arrowEl.style.color  = "#00e676";
+      phaseLbl.textContent = "完了";
+      instrEl.textContent  = "キャリブレーション完了！次の画面へ移動します";
+      progressBar.style.width = "100%";
+      stepInfo.textContent    = "完了";
+      timerBar.style.width    = "0%";
+
+      setTimeout(() => {
+        window.location.replace("step3_gesture.html");
+      }, 1000);
+    }
+
+    // ── プログレス更新 ─────────────────────────
+    // slow=1ステップ、fast=1ステップ → 4方向で計8ステップ
+    function updateProgress() {
+      const phaseOffset = { neutral: 0, slow: 0, fast: 1 };
+      const currentStep = dirIdx * 2 + (phaseOffset[phase] || 0);
+      const totalSteps  = DIRECTIONS.length * 2;
+      progressBar.style.width = (currentStep / totalSteps * 100) + "%";
+      stepInfo.textContent    = `${currentStep + 1} / ${totalSteps}`;
+    }
+
+    // ── 方向別の変位量を取得 ───────────────────
+    function getDisplacement(currAngle, neutral, dir) {
+      if (!neutral) return 0;
+      if (dir === "left" || dir === "right") {
+        return Math.abs(currAngle.yaw - neutral.yaw);
+      }
+      return Math.abs(currAngle.pitch - neutral.pitch);
+    }
+
+    // ── FaceMeshコールバック ───────────────────
+    function onResults(results) {
+      const now = performance.now();
+
+      if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
+        if (faceVisible) {
+          faceVisible = false;
+          overlay.classList.add("visible");
+          // フェーズタイマーをリセット（再検出後に最初から計測する）
+          phaseStart = null;
+          if (phase === "neutral") neutralSamples = [];
+        }
+        prevAngle = null;
+        prevTime  = null;
+        return;
+      }
+
+      if (!faceVisible) {
+        faceVisible = true;
+        overlay.classList.remove("visible");
+      }
+
+      if (phase === "done") return;
+
+      const landmarks = results.multiFaceLandmarks[0];
+      const currAngle = ha_calcAngle(landmarks);
+      const dt        = (prevTime && prevTime > 0) ? (now - prevTime) / 1000 : 0;
+
+      if (phase === "face_wait") {
+        enterNeutral();
+      }
+
+      if (phase === "neutral") {
+        if (!phaseStart) phaseStart = now;
+        neutralSamples.push(currAngle);
+        const elapsed = now - phaseStart;
+        timerBar.style.width = Math.min(elapsed / NEUTRAL_MS * 100, 100) + "%";
+        if (elapsed >= NEUTRAL_MS) {
+          neutralAngle = {
+            yaw:   neutralSamples.reduce((a, b) => a + b.yaw,   0) / neutralSamples.length,
+            pitch: neutralSamples.reduce((a, b) => a + b.pitch, 0) / neutralSamples.length,
+          };
+          enterSlow();
+        }
+
+      } else if (phase === "slow") {
+        if (!phaseStart) phaseStart = now;
+        const dir  = DIRECTIONS[dirIdx];
+        const disp = getDisplacement(currAngle, neutralAngle, dir);
+        if (disp > slowMaxDisp) slowMaxDisp = disp;
+        const elapsed = now - phaseStart;
+        timerBar.style.width = Math.min(elapsed / SLOW_MS * 100, 100) + "%";
+        if (elapsed >= SLOW_MS) {
+          enterFast();
+        }
+
+      } else if (phase === "fast") {
+        if (!phaseStart) phaseStart = now;
+        if (prevAngle && dt > 0) {
+          const speed = ha_calcSpeed(prevAngle, currAngle, dt);
+          if (speed.speedTotal > fastPeakSpeed) fastPeakSpeed = speed.speedTotal;
+        }
+        const elapsed = now - phaseStart;
+        timerBar.style.width = Math.min(elapsed / FAST_MS * 100, 100) + "%";
+        if (elapsed >= FAST_MS) {
+          nextDirection();
+        }
+      }
+
+      prevAngle = currAngle;
+      prevTime  = now;
+    }
+
+    // ── FaceMesh 初期化 ────────────────────────
+    const faceMesh = new FaceMesh({
+      locateFile: (file) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
+    });
+
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: false,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+
+    faceMesh.onResults(onResults);
+
+    // ── MJPEG → Canvas → FaceMesh ────────────
+    const procCanvas = document.createElement('canvas');
+    procCanvas.width  = 640;
+    procCanvas.height = 480;
+    const procCtx = procCanvas.getContext('2d');
+
+    async function processFrame() {
+      procCtx.drawImage(video, 0, 0, 640, 480);
+      await faceMesh.send({ image: procCanvas });
+      requestAnimationFrame(processFrame);
+    }
+
+    video.onload = () => {
+      instrEl.textContent = "顔を検出中...";
+      processFrame();
+    };
+    video.onerror = () => {
+      instrEl.textContent = "カメラの起動に失敗しました（MJPEGサーバーを確認）";
+    };
+  </script>
+
+</body>
+</html>

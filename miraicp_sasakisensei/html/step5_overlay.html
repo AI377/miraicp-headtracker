@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>操作中</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+    }
+
+    /* ── メインボックス（右下固定・半透明） ── */
+    #overlay-box {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      z-index: 9999;
+      background: rgba(255, 255, 255, 0.42);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.6);
+      border-radius: 14px;
+      padding: 12px 16px 14px;
+      min-width: 168px;
+      color: #1a1a1a;
+      font-family: sans-serif;
+      user-select: none;
+      box-shadow: 0 4px 24px rgba(0, 0, 0, 0.18);
+    }
+
+    /* 使用時間 */
+    #timer {
+      font-size: 0.88rem;
+      font-weight: bold;
+      color: #222;
+      text-align: center;
+      margin-bottom: 4px;
+    }
+
+    /* 顔検出・WS状態 */
+    #status-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 0.7rem;
+      color: #555;
+      margin-bottom: 10px;
+      min-height: 1em;
+    }
+
+    #ws-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #aaa;
+      flex-shrink: 0;
+      transition: background 0.3s;
+    }
+    #ws-dot.connecting { background: #ff9800; }
+    #ws-dot.connected  { background: #00c853; }
+    #ws-dot.error      { background: #f44336; }
+
+    /* カメラプレビュー */
+    #cam-wrap {
+      position: relative;
+      width: 160px;
+      height: 120px;
+      border-radius: 6px;
+      overflow: hidden;
+      margin: 8px auto 0;
+      border: 2px solid rgba(0,0,0,0.15);
+    }
+    #cam-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      display: block;
+    }
+    #cam-status {
+      position: absolute;
+      bottom: 4px;
+      left: 0; right: 0;
+      text-align: center;
+      font-size: 0.65rem;
+      color: #fff;
+      text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+    }
+
+    /* 終了ボタン＋プログレスサークル */
+    #stop-container {
+      position: relative;
+      width: 80px;
+      height: 80px;
+      margin: 0 auto;
+    }
+
+    #stop-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      transform: rotate(-90deg);
+    }
+
+    .stop-track {
+      fill: none;
+      stroke: rgba(0, 0, 0, 0.12);
+      stroke-width: 5;
+    }
+
+    #stop-ring {
+      fill: none;
+      stroke: #e53935;
+      stroke-width: 5;
+      stroke-linecap: round;
+      /* r=35 → 周長 ≈ 219.91 */
+      stroke-dasharray: 219.91;
+      stroke-dashoffset: 219.91;
+      transition: stroke-dashoffset 0.05s linear;
+    }
+
+    #stop-btn {
+      position: absolute;
+      inset: 9px;
+      border-radius: 50%;
+      background: #e53935;
+      border: none;
+      color: #fff;
+      font-size: 0.78rem;
+      font-weight: bold;
+      cursor: pointer;
+      transition: background 0.2s;
+      z-index: 1;
+      line-height: 1.3;
+    }
+    #stop-btn:hover  { background: #c62828; }
+    #stop-btn.active { background: #b71c1c; }
+    #stop-btn.done   { background: #7f0000; }
+  </style>
+</head>
+<body>
+
+  <div id="overlay-box">
+    <div id="timer">使用時間：00:00</div>
+    <div id="status-row">
+      <span id="ws-dot" class="connecting"></span>
+      <span id="ws-label">接続中...</span>
+    </div>
+
+    <div id="cam-wrap">
+      <img id="cam-img" src="http://localhost:8081/video" alt="camera" crossorigin="anonymous">
+      <div id="cam-status">確認中...</div>
+    </div>
+
+    <div id="stop-container">
+      <svg id="stop-svg" viewBox="0 0 80 80">
+        <circle class="stop-track" cx="40" cy="40" r="35" />
+        <circle id="stop-ring"    cx="40" cy="40" r="35" />
+      </svg>
+      <button id="stop-btn"
+              onmouseenter="onStopEnter()"
+              onmouseleave="onStopLeave()">
+        終了<br><small style="font-size:0.6em;font-weight:normal;">5秒</small>
+      </button>
+    </div>
+  </div>
+
+  <script>
+    "use strict";
+
+    // ── キャリブレーション＋ジェスチャーデータ読み込み ──
+    const calibRaw     = localStorage.getItem("miraicp_calib");
+    const calib        = calibRaw ? JSON.parse(calibRaw) : null;
+    const gestureRaw   = localStorage.getItem("miraicp_gesture");
+    const gesture      = gestureRaw ? JSON.parse(gestureRaw) : null;
+    const DEFAULT_SENS = 300;
+    const calibSensX   = (calib ? calib.sensitivity_x    : DEFAULT_SENS) * 4.7;
+    const calibSensY   = (calib ? calib.sensitivity_y    : DEFAULT_SENS) * 4.7;
+    const scrollThresh = calib ? calib.scrollThreshold : 1.5;
+
+    // ── 定数 ──────────────────────────────────
+    const WS_URL         = "ws://localhost:8765";
+    const WS_MAX_RETRIES = 10;
+    const WS_RETRY_MS    = 1000;
+    const STOP_HOLD_MS   = 5000;
+    const STOP_CIRCUMF   = 219.91;
+
+    // ── DOM ───────────────────────────────────
+    const timerEl   = document.getElementById("timer");
+    const wsDot     = document.getElementById("ws-dot");
+    const wsLabel   = document.getElementById("ws-label");
+    const stopBtn   = document.getElementById("stop-btn");
+    const stopRing  = document.getElementById("stop-ring");
+    const camStatus = document.getElementById("cam-status");
+
+    // ── 使用時間タイマー ──────────────────────
+    const startedAt = Date.now();
+    setInterval(() => {
+      const sec = Math.floor((Date.now() - startedAt) / 1000);
+      const mm  = String(Math.floor(sec / 60)).padStart(2, "0");
+      const ss  = String(sec % 60).padStart(2, "0");
+      timerEl.textContent = "使用時間：" + mm + ":" + ss;
+    }, 1000);
+
+    // ── WebSocket ─────────────────────────────
+    let ws          = null;
+    let wsRetries   = 0;
+    let wsConnected = false;
+
+    function connectWS() {
+      setWsUI("connecting", "接続中... (" + (wsRetries + 1) + "/" + WS_MAX_RETRIES + ")");
+      ws = new WebSocket(WS_URL);
+
+      ws.onopen = () => {
+        wsRetries   = 0;
+        wsConnected = true;
+        setWsUI("connected", "接続完了");
+        // calibrate送信 → Python側でカメラ追跡・ジェスチャー検出を開始
+        ws.send(JSON.stringify({
+          type:              "calibrate",
+          sensitivity_x:    calibSensX,
+          sensitivity_y:    calibSensY,
+          scroll_threshold: scrollThresh,
+          gesture_type:     gesture ? gesture.type : null,
+          gesture_avg_yaw:  gesture && gesture.avgAngle ? gesture.avgAngle.yaw   : null,
+          gesture_avg_pitch:gesture && gesture.avgAngle ? gesture.avgAngle.pitch : null,
+        }));
+      };
+
+      ws.onmessage = (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.type === "face_status") {
+            const detected = data.detected;
+            wsLabel.textContent = detected ? "顔検出中" : "顔未検出";
+            camStatus.textContent = detected ? "✓ 顔検出" : "顔未検出";
+            camStatus.style.color = detected ? "#00e676" : "#ff5252";
+          }
+        } catch (_) {}
+      };
+
+      ws.onclose = () => {
+        wsConnected = false;
+        if (wsRetries < WS_MAX_RETRIES) {
+          wsRetries++;
+          setWsUI("connecting", "再接続中...");
+          setTimeout(connectWS, WS_RETRY_MS);
+        } else {
+          setWsUI("error", "接続失敗");
+        }
+      };
+
+      ws.onerror = () => {};
+    }
+
+    function setWsUI(state, label) {
+      wsDot.className     = state;
+      wsLabel.textContent = label;
+    }
+
+    // ── 終了ボタン ─────────────────────────────
+    let isHoldingStop  = false;
+    let stopHoldStart  = null;
+    let stopIntervalId = null;
+    let stopDone       = false;
+
+    function onStopEnter() {
+      if (stopDone) return;
+      isHoldingStop = true;
+      stopHoldStart = performance.now();
+      stopBtn.classList.add("active");
+      stopIntervalId = setInterval(tickStop, 50);
+    }
+
+    function onStopLeave() {
+      if (stopDone) return;
+      isHoldingStop = false;
+      clearInterval(stopIntervalId);
+      stopIntervalId = null;
+      stopBtn.classList.remove("active");
+      stopRing.style.strokeDashoffset = STOP_CIRCUMF;
+    }
+
+    function tickStop() {
+      if (!isHoldingStop) { clearInterval(stopIntervalId); return; }
+      const elapsed = performance.now() - stopHoldStart;
+      const pct     = Math.min(elapsed / STOP_HOLD_MS, 1);
+      stopRing.style.strokeDashoffset = STOP_CIRCUMF * (1 - pct);
+      if (pct >= 1) {
+        clearInterval(stopIntervalId);
+        onStopComplete();
+      }
+    }
+
+    function onStopComplete() {
+      stopDone = true;
+      stopRing.style.strokeDashoffset = 0;
+      stopBtn.classList.remove("active");
+      stopBtn.classList.add("done");
+      stopBtn.textContent = "✓";
+      if (ws && wsConnected && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "stop" }));
+      }
+      if (ws) ws.close();
+      setTimeout(() => {
+        if (window.opener) {
+          // opener（step4タブ）をstep1へ戻してからpopupを閉じる
+          try { window.opener.location.replace("step1_face.html"); } catch(e) {}
+          window.close();
+        } else {
+          window.location.replace("step1_face.html");
+        }
+      }, 400);
+    }
+
+    connectWS();
+  </script>
+
+</body>
+</html>

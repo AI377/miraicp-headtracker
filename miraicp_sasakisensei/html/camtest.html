@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="UTF-8"><title>カメラテスト</title></head>
+<body style="background:#111;color:#fff;font-family:sans-serif;padding:20px">
+  <h2>カメラデバイス確認</h2>
+  <pre id="log">確認中...</pre>
+  <video id="v" autoplay playsinline muted width="640" height="480"
+         style="border:2px solid #555;display:block;margin-top:16px"></video>
+
+  <script>
+  const log = document.getElementById('log');
+  const v   = document.getElementById('v');
+
+  async function main() {
+    // まず permission を取得
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: true });
+      s.getTracks().forEach(t => t.stop());
+    } catch(e) {
+      log.textContent += '\ngetUserMedia(any) 失敗: ' + e.name + ' - ' + e.message;
+    }
+
+    // デバイス一覧
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === 'videoinput');
+    log.textContent = 'カメラデバイス数: ' + cams.length + '\n';
+    cams.forEach((d, i) => {
+      log.textContent += `[${i}] label="${d.label}" id=${d.deviceId.slice(0,12)}...\n`;
+    });
+
+    // 制約なしで直接試す
+    log.textContent += '\n制約なし getUserMedia({ video: true }) を試行...\n';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      v.srcObject = stream;
+      log.textContent += '→ 成功！\n';
+    } catch(e) {
+      log.textContent += '→ 失敗: ' + e.name + ' - ' + e.message + '\n';
+    }
+  }
+
+  main().catch(e => { log.textContent += '\nエラー: ' + e; });
+  </script>
+</body>
+</html>

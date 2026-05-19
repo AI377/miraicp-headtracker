@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STEP 1 - 顔合わせ</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #111;
+      color: #fff;
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    h1 {
+      font-size: 1.2rem;
+      margin-bottom: 16px;
+      letter-spacing: 0.05em;
+      color: #ccc;
+    }
+
+    /* カメラ映像 */
+    #video-container {
+      position: relative;
+      width: 640px;
+      height: 480px;
+    }
+
+    #video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      border-radius: 8px;
+      transform: scaleX(-1); /* 鏡映し */
+    }
+
+    /* 顔認識用キャンバス（非表示） */
+    #canvas {
+      display: none;
+    }
+
+    /* 中央の円 */
+    #face-circle {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 200px;
+      height: 200px;
+      border-radius: 50%;
+      border: 4px solid #555;
+      transition: border-color 0.3s, box-shadow 0.3s;
+      pointer-events: none;
+    }
+
+    #face-circle.detected {
+      border-color: #00e676;
+      box-shadow: 0 0 24px #00e676aa;
+    }
+
+    /* プログレスバー（円の下） */
+    #progress-wrap {
+      position: absolute;
+      bottom: -36px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 200px;
+      height: 6px;
+      background: #333;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    #progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #00e676;
+      border-radius: 4px;
+      transition: width 0.1s linear;
+    }
+
+    /* ステータステキスト */
+    #status {
+      margin-top: 56px;
+      font-size: 1rem;
+      color: #aaa;
+      min-height: 1.4em;
+    }
+
+    /* 顔未検出オーバーレイ */
+    #overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.75);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.4rem;
+      color: #ff5252;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.4s;
+      z-index: 100;
+    }
+
+    #overlay.visible {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>STEP 1 ― 顔合わせ</h1>
+
+  <div id="video-container">
+    <img id="video" src="http://localhost:8081/video" alt="camera" crossorigin="anonymous">
+    <canvas id="canvas"></canvas>
+
+    <div id="face-circle">
+      <div id="progress-wrap">
+        <div id="progress-bar"></div>
+      </div>
+    </div>
+  </div>
+
+  <p id="status">カメラを準備中...</p>
+
+  <div id="overlay">顔が検出できません</div>
+
+  <!-- MediaPipe FaceMesh（CDN） -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
+  <!-- 共通スクリプト -->
+  <script src="../head_angle.js"></script>
+  <script src="../gesture_model.js"></script>
+
+  <script>
+    "use strict";
+
+    // ── 定数 ──────────────────────────────────
+    const KEEP_MS      = 2000;  // 顔をキープすべき時間（ms）
+    const CIRCLE_R     = 100;   // 円の半径（px）
+
+    // ── DOM ───────────────────────────────────
+    const video       = document.getElementById("video");
+    const canvas      = document.getElementById("canvas");
+    const faceCircle  = document.getElementById("face-circle");
+    const progressBar = document.getElementById("progress-bar");
+    const statusEl    = document.getElementById("status");
+    const overlay     = document.getElementById("overlay");
+
+    // ── 状態管理 ──────────────────────────────
+    let keepStart   = null;   // キープ開始時刻
+    let faceVisible = false;  // 顔検出フラグ
+
+    // ── 顔が円内に収まっているか判定 ──────────
+    function isFaceInCircle(landmarks) {
+      const checkIdxs = [1, 152, 263, 33];
+      const videoW = 640;
+      const videoH = 480;
+
+      // 円の中心（ビデオ座標系）
+      const cx = videoW / 2;
+      const cy = videoH / 2;
+
+      for (const idx of checkIdxs) {
+        const lm = landmarks[idx];
+        // FaceMeshのランドマークは正規化座標(0〜1)で返る
+        const px = lm.x * videoW;
+        const py = lm.y * videoH;
+
+        // ビデオとHTML要素のスケール比を考慮
+        const scaleX = 640 / videoW;
+        const scaleY = 480 / videoH;
+        const dx = (px - cx) * scaleX;
+        const dy = (py - cy) * scaleY;
+
+        if (Math.sqrt(dx * dx + dy * dy) > CIRCLE_R) return false;
+      }
+      return true;
+    }
+
+    // ── FaceMeshコールバック ───────────────────
+    function onResults(results) {
+      if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
+        // 顔未検出
+        if (faceVisible) {
+          faceVisible = false;
+          keepStart   = null;
+          faceCircle.classList.remove("detected");
+          progressBar.style.width = "0%";
+          statusEl.textContent    = "顔を円の中に入れてください";
+          overlay.classList.add("visible");
+        }
+        return;
+      }
+
+      // 顔検出
+      if (!faceVisible) {
+        faceVisible = true;
+        overlay.classList.remove("visible");
+      }
+
+      const landmarks = results.multiFaceLandmarks[0];
+      const inCircle  = isFaceInCircle(landmarks);
+
+      if (inCircle) {
+        faceCircle.classList.add("detected");
+
+        if (!keepStart) keepStart = performance.now();
+        const elapsed = performance.now() - keepStart;
+        const pct     = Math.min(elapsed / KEEP_MS * 100, 100);
+        progressBar.style.width = pct + "%";
+        statusEl.textContent    = "そのままキープ...";
+
+        if (elapsed >= KEEP_MS) {
+          statusEl.textContent = "認識完了！次の画面へ移動します";
+          setTimeout(() => {
+            window.location.replace("step2_calibration.html");
+          }, 300);
+        }
+      } else {
+        faceCircle.classList.remove("detected");
+        keepStart = null;
+        progressBar.style.width = "0%";
+        statusEl.textContent    = "顔を円の中に入れてください";
+      }
+    }
+
+    // ── FaceMesh 初期化 ────────────────────────
+    const faceMesh = new FaceMesh({
+      locateFile: (file) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
+    });
+
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: false,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+
+    faceMesh.onResults(onResults);
+
+    // ── MJPEG → Canvas → FaceMesh ────────────
+    const procCanvas = document.createElement('canvas');
+    procCanvas.width  = 640;
+    procCanvas.height = 480;
+    const procCtx = procCanvas.getContext('2d');
+
+    async function processFrame() {
+      procCtx.drawImage(video, 0, 0, 640, 480);
+      await faceMesh.send({ image: procCanvas });
+      requestAnimationFrame(processFrame);
+    }
+
+    video.onload = () => {
+      statusEl.textContent = "顔を円の中に入れてください";
+      processFrame();
+    };
+    video.onerror = () => {
+      statusEl.textContent = "カメラの起動に失敗しました（MJPEGサーバーを確認）";
+    };
+  </script>
+
+</body>
+</html>
